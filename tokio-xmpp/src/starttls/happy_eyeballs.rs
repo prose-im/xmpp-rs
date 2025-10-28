@@ -1,10 +1,12 @@
 use super::error::{ConnectorError, Error};
 use futures::{future::select_ok, FutureExt};
+use hickory_resolver::config::{ResolverConfig, ResolverOpts};
 use hickory_resolver::{
-    config::LookupIpStrategy, name_server::TokioConnectionProvider, IntoName, TokioAsyncResolver,
+    config::{NameServerConfig, Protocol}, IntoName,
+    TokioAsyncResolver
 };
 use log::debug;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use tokio::net::TcpStream;
 
 pub async fn connect_to_host(domain: &str, port: u16) -> Result<TcpStream, Error> {
@@ -16,10 +18,7 @@ pub async fn connect_to_host(domain: &str, port: u16) -> Result<TcpStream, Error
             .map_err(|e| Error::from(crate::Error::Io(e)))?);
     }
 
-    let (config, mut options) =
-        hickory_resolver::system_conf::read_system_conf().map_err(ConnectorError::Resolve)?;
-    options.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
-    let resolver = TokioAsyncResolver::new(config, options, TokioConnectionProvider::default());
+    let resolver = make_resolver();
 
     let ips = resolver
         .lookup_ip(ascii_domain)
@@ -50,7 +49,7 @@ pub async fn connect_with_srv(
             .map_err(|e| Error::from(crate::Error::Io(e)))?);
     }
 
-    let resolver = TokioAsyncResolver::tokio_from_system_conf().map_err(ConnectorError::Resolve)?;
+    let resolver = make_resolver();
 
     let srv_domain = format!("{}.{}.", srv, ascii_domain)
         .into_name()
@@ -64,7 +63,9 @@ pub async fn connect_with_srv(
                 debug!("Attempting connection to {srv_domain} {srv}");
                 match connect_to_host(&srv.target().to_ascii(), srv.port()).await {
                     Ok(stream) => return Ok(stream),
-                    Err(_) => {}
+                    Err(e) => {
+                        println!("Connection failed to {}:{} - Error: {:?}", srv.target().to_ascii(), srv.port(), e);
+                    }
                 }
             }
             Err(crate::Error::Disconnected.into())
@@ -75,4 +76,27 @@ pub async fn connect_with_srv(
             connect_to_host(domain, fallback_port).await
         }
     }
+}
+
+fn make_resolver() -> TokioAsyncResolver {
+    let mut config = ResolverConfig::new();
+
+    // Only IPv4 Cloudflare DNS servers
+    config.add_name_server(NameServerConfig {
+        socket_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
+        protocol: Protocol::Udp,
+        tls_dns_name: None,
+        trust_negative_responses: true,
+        bind_addr: None,
+    });
+
+    config.add_name_server(NameServerConfig {
+        socket_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)), 53),
+        protocol: Protocol::Udp,
+        tls_dns_name: None,
+        trust_negative_responses: true,
+        bind_addr: None,
+    });
+
+    TokioAsyncResolver::tokio(config, ResolverOpts::default())
 }
